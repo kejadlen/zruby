@@ -1300,3 +1300,120 @@ test "Integer.sqrt and pow with a modulus" {
         \\[4, 5, 99999999999999999999, 4, true, 37050419, 2147483648, Math::DomainError, TypeError, 1, -4, 1, -2, 976371285, 77620764492257879653573418807027849598, -8643242846220470713973111, RangeError, TypeError, ZeroDivisionError]
     , v.cast(RString).slice());
 }
+
+const hegel = @import("hegel.zig");
+
+/// `min_len` to `max_len` digits, the top one nonzero, so the magnitude is as
+/// long as it looks.
+fn drawDigits(tc: *hegel.TestCase, min_len: usize, max_len: usize) ![]Digit {
+    const ds = try tc.arena.alloc(Digit, try tc.int(usize, min_len, max_len));
+    for (ds[0 .. ds.len - 1]) |*d| d.* = try tc.int(Digit, 0, std.math.maxInt(Digit));
+    ds[ds.len - 1] = try tc.int(Digit, 1, std.math.maxInt(Digit));
+    return ds;
+}
+
+test "property: every multiplication method agrees with schoolbook" {
+    try hegel.check(@src(), .{}, {}, struct {
+        fn prop(_: void, tc: *hegel.TestCase) !void {
+            tc.note_draws = false;
+            // Past the Toom-3 threshold, with y up to twice x's length and
+            // beyond for mulBalance, and squares for the sqrMag paths.
+            const x = try drawDigits(tc, 1, toom3_digits + toom3_digits / 2);
+            const y = if (try tc.boolean()) x else try drawDigits(tc, 1, 3 * toom3_digits);
+            tc.note("x: {d} digits, y: {d} digits, square: {}", .{ x.len, y.len, x.ptr == y.ptr });
+
+            const want = try tc.arena.alloc(Digit, x.len + y.len);
+            mulMag(want, x, y);
+            const got = try tc.arena.alloc(Digit, x.len + y.len);
+            try mulInto(tc.arena, got, x, y);
+            if (std.mem.indexOfDiff(Digit, want, got)) |i| {
+                tc.note("first wrong digit: {d}", .{i});
+                return error.ProductsDiffer;
+            }
+        }
+    }.prop);
+}
+
+test "property: long division leaves x == q * y + r with r < y" {
+    try hegel.check(@src(), .{}, {}, struct {
+        fn prop(_: void, tc: *hegel.TestCase) !void {
+            tc.note_draws = false;
+            // Single-digit divisors take divremSingle instead.
+            const y = try drawDigits(tc, 2, 40);
+            const x = try drawDigits(tc, y.len, y.len + 40);
+            try tc.assume(cmpMag(x, y) != .lt);
+            tc.note("x: {d} digits, y: {d} digits", .{ x.len, y.len });
+
+            const q = try tc.arena.alloc(Digit, x.len - y.len + 1);
+            const r = try tc.arena.alloc(Digit, y.len);
+            try divmodMag(tc.arena, q, r, x, y);
+            if (cmpMag(r, y) != .lt) return error.RemainderTooBig;
+
+            const qy = try tc.arena.alloc(Digit, q.len + y.len);
+            mulMag(qy, q, y);
+            const back = try tc.arena.alloc(Digit, qy.len + 1);
+            addMag(back, qy, r);
+            if (cmpMag(back, x) != .eq) return error.QuotientWrong;
+        }
+    }.prop);
+}
+
+/// An Integer `Value` that fits, read back exactly.
+fn toI256(v: Value) i256 {
+    if (v.isFixnum()) return v.toInt();
+    const big = v.cast(RBignum);
+    std.debug.assert(big.len <= 4);
+    var mag: u256 = 0;
+    for (big.digits(), 0..) |d, i| mag |= @as(u256, d) << @intCast(i * digit_bits);
+    const m: i256 = @intCast(mag);
+    return if (big.isNegative()) -m else m;
+}
+
+/// An i128 of a drawn bit length, so both sides of the Fixnum range (and of
+/// each digit) come up often rather than almost never.
+fn drawI128(tc: *hegel.TestCase) !i128 {
+    const bits = try tc.int(u7, 0, 127);
+    const lim: i128 = @intCast((@as(u128, 1) << bits) - 1);
+    return tc.int(i128, -lim - 1, lim);
+}
+
+test "property: Integer arithmetic agrees with i256, Fixnum or bignum" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A planted floor-division bug on two-digit quotients was found on 5 of 10
+    // seeds at 100 cases, and on all 10 at 1000, which run in under a second.
+    try hegel.check(@src(), .{ .test_cases = 1000 }, vm.runtime(), struct {
+        fn prop(rt: *Runtime, tc: *hegel.TestCase) !void {
+            const a = try drawI128(tc);
+            const b = try drawI128(tc);
+            const s = try tc.int(u8, 0, 127);
+            const wa: i256 = a;
+            const wb: i256 = b;
+
+            const scope = rt.newScope();
+            defer scope.release();
+            const x = scope.holdRef(try RBignum.fromI128(rt, a));
+            const y = scope.holdRef(try RBignum.fromI128(rt, b));
+            try tc.expectEqual(wa, toI256(x.get()));
+
+            // Each result is read before the next call allocates and can move it.
+            try tc.expectEqual(wa + wb, toI256(try plus(rt, x.get(), y.get())));
+            try tc.expectEqual(wa - wb, toI256(try minus(rt, x.get(), y.get())));
+            try tc.expectEqual(wa * wb, toI256(try mul(rt, x.get(), y.get())));
+            try tc.expectEqual(-wa, toI256(try negate(rt, x.get())));
+            try tc.expectEqual(std.math.order(wa, wb), cmp(x.get(), y.get()));
+            try tc.expectEqual(wa & wb, toI256(try bitOp(rt, x.get(), y.get(), .@"and")));
+            try tc.expectEqual(wa | wb, toI256(try bitOp(rt, x.get(), y.get(), .@"or")));
+            try tc.expectEqual(wa ^ wb, toI256(try bitOp(rt, x.get(), y.get(), .xor)));
+            try tc.expectEqual(wa << s, toI256(try lshift(rt, x.get(), s)));
+            try tc.expectEqual(wa >> s, toI256(try rshift(rt, x.get(), s)));
+            if (b != 0) {
+                const dm = try divmod(rt, x.get(), y.get());
+                try tc.expectEqual(@divFloor(wa, wb), toI256(dm.q));
+                try tc.expectEqual(@mod(wa, wb), toI256(dm.r));
+            }
+        }
+    }.prop);
+}
