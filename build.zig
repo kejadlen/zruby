@@ -750,6 +750,8 @@ pub fn build(b: *std.Build) void {
 
     const build_opts = b.addOptions();
     build_opts.addOption(GcBackend, "gc_backend", gc_backend);
+    const hegel_asset = libhegelAsset(target.result);
+    build_opts.addOption(bool, "have_hegel", hegel_asset != null);
     build_opts.addOption(bool, "gc_stress", gc_stress);
     build_opts.addOption(bool, "gc_verify_barriers", gc_verify_barriers);
     build_opts.addOption(bool, "lift_round_trip", lift_round_trip);
@@ -997,6 +999,7 @@ pub fn build(b: *std.Build) void {
     addOnigmoSource(b, exe_test_mod);
     addRbsSource(b, exe_test_mod);
     exe_test_mod.addCSourceFile(.{ .file = b.path("src/capi/c_bridge.c") });
+    if (hegel_asset) |asset| linkLibhegel(b, target, exe_test_mod, asset);
 
     const exe_unit_tests = b.addTest(.{
         .root_module = exe_test_mod,
@@ -1071,4 +1074,64 @@ fn linkMmtk(b: *std.Build, target: std.Build.ResolvedTarget, m: *std.Build.Modul
             m.linkSystemLibrary(lib, .{});
         }
     }
+}
+
+/// libhegel, the property-based testing engine behind `src/hegel.zig`
+/// (https://hegel.dev). It is a Rust staticlib, but linked from its prebuilt
+/// release assets so that `zig build test` needs no cargo. Bump the version and
+/// every hash together; each release publishes `<asset>.sha256` beside it.
+const libhegel_version = "0.53.5";
+const libhegel_header_sha256 = "b62ba947c7688c8a58df93e2ba99f8700f030ad6f865fc7772076b37aa38733b";
+
+const LibhegelAsset = struct { name: []const u8, sha256: []const u8 };
+
+/// The release asset for `t`, or null where libhegel publishes none; there the
+/// property tests skip.
+fn libhegelAsset(t: std.Target) ?LibhegelAsset {
+    return switch (t.os.tag) {
+        .linux => if (!t.abi.isGnu()) null else switch (t.cpu.arch) {
+            .x86_64 => .{ .name = "libhegel-linux-amd64.a", .sha256 = "e18ffd449ae2801cded9dd2cbd859e9783cb1cc0e627eebb86d9cd457362fc93" },
+            .aarch64 => .{ .name = "libhegel-linux-arm64.a", .sha256 = "96f385d51a95aefd30bed92433dc7c648c6e5212e591af3b7c2ff571661d4d4f" },
+            else => null,
+        },
+        .macos => switch (t.cpu.arch) {
+            .aarch64 => .{ .name = "libhegel-darwin-arm64.a", .sha256 = "5a079f6aa8bcfc396b89bc3786372d7bdcadc0fec2e2aa45571d12661bf17e1c" },
+            else => null,
+        },
+        else => null,
+    };
+}
+
+fn linkLibhegel(b: *std.Build, target: std.Build.ResolvedTarget, m: *std.Build.Module, asset: LibhegelAsset) void {
+    const fetch = b.addExecutable(.{
+        .name = "fetch",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tool/fetch/main.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const header = fetchLibhegelFile(b, fetch, "hegel.h", libhegel_header_sha256);
+    const lib = fetchLibhegelFile(b, fetch, asset.name, asset.sha256);
+
+    const translate = b.addTranslateC(.{
+        .root_source_file = header,
+        .target = target,
+        .optimize = m.optimize orelse .Debug,
+    });
+    m.addImport("hegel_c", translate.createModule());
+    m.addObjectFile(lib);
+    // The Rust runtime's unwinder and threads; libc comes from `link_libc`,
+    // and libSystem covers these on macOS.
+    if (!target.result.os.tag.isDarwin()) {
+        for ([_][]const u8{ "gcc_s", "pthread", "m", "dl" }) |name| m.linkSystemLibrary(name, .{});
+    }
+}
+
+fn fetchLibhegelFile(b: *std.Build, fetch: *std.Build.Step.Compile, name: []const u8, sha256: []const u8) std.Build.LazyPath {
+    const run = b.addRunArtifact(fetch);
+    run.setName(b.fmt("fetch {s}", .{name}));
+    run.addArg(b.fmt("https://github.com/hegeldev/hegel/releases/download/libhegel%2F{s}/{s}", .{ libhegel_version, name }));
+    run.addArg(sha256);
+    return run.addOutputFileArg(name);
 }

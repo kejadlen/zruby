@@ -3,3 +3,4 @@ zig-out/
 zig-pkg/
 mmtk-zruby/target/
 rubyspec_temp/
+.hegel/
