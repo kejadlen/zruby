@@ -41,10 +41,24 @@ const Expr = union(enum) {
     pow: struct { e: *const Expr, k: u8 },
     cond: struct { c: *const Cond, t: *const Expr, e: *const Expr },
     minmax: struct { max: bool, l: *const Expr, r: *const Expr },
-    call: struct { h: u8, l: *const Expr, r: *const Expr },
+    /// `r` is null where the helper's default fills `b`; `splat` passes
+    /// `*[l, r]`; a yielder's call carries the block it yields to.
+    call: struct { h: u8, l: *const Expr, r: ?*const Expr, splat: bool = false, block: ?Block = null },
+    /// `(GC.start; e)`: a collection, which moves every object, while the
+    /// operands before `e` are held.
+    gc: *const Expr,
     assign: struct { v: u8, e: *const Expr },
     /// `->(k<depth>) { body }.call(arg)`
     lambda: struct { depth: u8, arg: *const Expr, body: *const Expr },
+    /// `a<a>[k]`, `k` in -3..2: every array keeps at least three elements.
+    aref: struct { a: u8, k: i8 },
+    asize: u8,
+    /// `(a<a>[k] = e)`
+    aset: struct { a: u8, k: i8, e: *const Expr },
+    /// `b<b>.x`
+    bget: u8,
+    /// `(b<b>.x = e)`
+    bset: struct { b: u8, e: *const Expr },
 };
 
 const Cond = union(enum) {
@@ -79,15 +93,44 @@ const Stmt = union(enum) {
     next: *const Cond,
     /// Only where `return` ends the program: in a method or a lambda.
     @"return": *const Cond,
+    /// `a<a> << e`
+    apush: struct { a: u8, e: *const Expr },
+    aassign: struct { dst: u8, src: ArraySrc },
+    bassign: struct { dst: u8, src: BoxSrc },
+    /// `a<a>.map! { |k<depth>| body }`
+    amap: struct { a: u8, depth: u8, body: *const Expr },
 };
+
+/// `a1 = a0`, `a1 = a0.dup` or `a1 = [e, e, e]`.
+const ArraySrc = union(enum) { alias: u8, dup: u8, new: [3]*const Expr };
+
+/// `b1 = b0` or `b1 = Box.new(e)`.
+const BoxSrc = union(enum) { alias: u8, new: *const Expr };
 
 const Context = enum { top, method, params, typed, block, lambda };
 
+/// `{ |k<depth>, k<depth + 1>| body }`
+const Block = struct { depth: u8, body: *const Expr };
+
+/// How a helper takes `b`, or that it yields `a` and `b` to its block.
+const HelperKind = enum { plain, optional, keyword, splat, yielder };
+
+const Helper = struct {
+    kind: HelperKind,
+    /// What it answers, over `a` and `b`. A yielder answers its block's value.
+    body: *const Expr,
+    /// `b`'s default, over `a`, for an optional or keyword `b`.
+    default: *const Expr,
+};
+
 const Program = struct {
-    helpers: []const *const Expr,
+    helpers: []const Helper,
     init: []const Int,
     body: []const Stmt,
     context: Context,
+    /// The arrays `a0`... start as, and the `x` the boxes `b0`... start with.
+    arrays: []const [3]Int,
+    boxes: []const Int,
 };
 
 const op_assign_ops = [_]BinOp{ .add, .sub, .mul, .div, .mod, .band, .bor, .bxor, .shl, .shr };
@@ -108,6 +151,9 @@ const Gen = struct {
     nlocals: u8 = 0,
     nhelpers: u8 = 0,
     in_helper: bool = false,
+    /// In a default for `b`, where only `a` is bound.
+    only_a: bool = false,
+    helper_kinds: []const HelperKind = &.{},
     /// Block parameters in scope: `k0` to `k<blocks - 1>`.
     blocks: u8 = 0,
     whiles: u8 = 0,
@@ -115,6 +161,8 @@ const Gen = struct {
     loops: u8 = 0,
     stmts_left: u16 = 40,
     can_return: bool = false,
+    narrays: u8 = 0,
+    nboxes: u8 = 0,
 
     fn new(g: *Gen, v: anytype) !*const @TypeOf(v) {
         const p = try g.a.create(@TypeOf(v));
@@ -141,7 +189,7 @@ const Gen = struct {
             2 => if (g.blocks > 0)
                 return g.new(Expr{ .param = try g.tc.int(u8, 0, g.blocks - 1) }),
             3 => if (g.in_helper)
-                return g.new(Expr{ .arg = try g.tc.int(u1, 0, 1) }),
+                return g.new(Expr{ .arg = if (g.only_a) 0 else try g.tc.int(u1, 0, 1) }),
             else => {},
         }
         return g.new(Expr{ .lit = try g.literal() });
@@ -150,8 +198,18 @@ const Gen = struct {
     fn expr(g: *Gen, depth: u8) anyerror!*const Expr {
         if (depth == 0 or try g.tc.int(u8, 0, 2) == 0) return g.leaf();
         const d = depth - 1;
-        switch (try g.tc.int(u8, 0, 8)) {
+        switch (try g.tc.int(u8, 0, 11)) {
             0 => return g.new(Expr{ .unary = .{ .op = try g.pick(Unary), .e = try g.expr(d) } }),
+            7 => return g.new(Expr{ .gc = try g.expr(d) }),
+            8 => if (!g.in_helper) switch (try g.tc.int(u8, 0, 2)) {
+                0 => if (g.narrays > 0) return g.new(Expr{ .aref = .{ .a = try g.array(), .k = try g.index() } }),
+                1 => if (g.narrays > 0) return g.new(Expr{ .asize = try g.array() }),
+                else => if (g.nboxes > 0) return g.new(Expr{ .bget = try g.box() }),
+            },
+            9 => if (!g.in_helper) switch (try g.tc.int(u8, 0, 1)) {
+                0 => if (g.narrays > 0) return g.new(Expr{ .aset = .{ .a = try g.array(), .k = try g.index(), .e = try g.expr(d) } }),
+                else => if (g.nboxes > 0) return g.new(Expr{ .bset = .{ .b = try g.box(), .e = try g.expr(d) } }),
+            },
             1 => {
                 const k = g.blocks;
                 const arg = try g.expr(d);
@@ -162,11 +220,24 @@ const Gen = struct {
             2 => return g.new(Expr{ .pow = .{ .e = try g.expr(d), .k = try g.tc.int(u8, 0, 4) } }),
             3 => return g.new(Expr{ .cond = .{ .c = try g.cond(d), .t = try g.expr(d), .e = try g.expr(d) } }),
             4 => return g.new(Expr{ .minmax = .{ .max = try g.tc.boolean(), .l = try g.expr(d), .r = try g.expr(d) } }),
-            5 => if (g.nhelpers > 0) return g.new(Expr{ .call = .{
-                .h = try g.tc.int(u8, 0, g.nhelpers - 1),
-                .l = try g.expr(d),
-                .r = try g.expr(d),
-            } }),
+            5 => if (g.nhelpers > 0) {
+                const h = try g.tc.int(u8, 0, g.nhelpers - 1);
+                const kind = g.helper_kinds[h];
+                const l = try g.expr(d);
+                const r: ?*const Expr = switch (kind) {
+                    .optional, .keyword => if (try g.tc.boolean()) null else try g.expr(d),
+                    else => try g.expr(d),
+                };
+                const splat = kind == .splat and try g.tc.boolean();
+                var blk: ?Block = null;
+                if (kind == .yielder) {
+                    const k = g.blocks;
+                    g.blocks += 2;
+                    defer g.blocks -= 2;
+                    blk = .{ .depth = k, .body = try g.expr(d) };
+                }
+                return g.new(Expr{ .call = .{ .h = h, .l = l, .r = r, .splat = splat, .block = blk } });
+            },
             6 => if (!g.in_helper) return g.new(Expr{ .assign = .{
                 .v = try g.tc.int(u8, 0, g.nlocals - 1),
                 .e = try g.expr(d),
@@ -205,7 +276,7 @@ const Gen = struct {
 
     fn stmt(g: *Gen) anyerror!Stmt {
         const nest = g.blocks + g.whiles < 3;
-        switch (try g.tc.int(u8, 0, 10)) {
+        switch (try g.tc.int(u8, 0, 11)) {
             2 => return .{ .op_assign = .{
                 .v = try g.local(),
                 .op = op_assign_ops[try g.tc.int(usize, 0, op_assign_ops.len - 1)],
@@ -269,29 +340,87 @@ const Gen = struct {
                 return .{ .begin = .{ .body = body, .rescue = rescue, .ensure = ensure } };
             },
             10 => if (g.can_return) return .{ .@"return" = try g.cond(1) },
+            11 => switch (try g.tc.int(u8, 0, 3)) {
+                0 => if (g.narrays > 0) return .{ .apush = .{ .a = try g.array(), .e = try g.expr(2) } },
+                1 => if (g.narrays > 0) {
+                    const dst = try g.array();
+                    const src: ArraySrc = switch (try g.tc.int(u8, 0, 2)) {
+                        0 => .{ .alias = try g.array() },
+                        1 => .{ .dup = try g.array() },
+                        else => .{ .new = .{ try g.expr(1), try g.expr(1), try g.expr(1) } },
+                    };
+                    return .{ .aassign = .{ .dst = dst, .src = src } };
+                },
+                2 => if (g.nboxes > 0) {
+                    const dst = try g.box();
+                    const src: BoxSrc = if (try g.tc.boolean()) .{ .alias = try g.box() } else .{ .new = try g.expr(1) };
+                    return .{ .bassign = .{ .dst = dst, .src = src } };
+                },
+                else => if (g.narrays > 0) {
+                    const a = try g.array();
+                    const k = g.blocks;
+                    g.blocks += 1;
+                    defer g.blocks -= 1;
+                    return .{ .amap = .{ .a = a, .depth = k, .body = try g.expr(2) } };
+                },
+            },
             else => {},
         }
         return .{ .assign = .{ .v = try g.local(), .e = try g.expr(3) } };
     }
 
     fn program(g: *Gen) !Program {
-        const helpers = try g.a.alloc(*const Expr, try g.tc.int(u8, 0, 3));
+        const n = try g.tc.int(u8, 0, 3);
+        const helpers = try g.a.alloc(Helper, n);
+        const kinds = try g.a.alloc(HelperKind, n);
+        g.helper_kinds = kinds;
         g.in_helper = true;
-        for (helpers, 0..) |*h, i| {
+        for (helpers, kinds, 0..) |*h, *kind, i| {
             g.nhelpers = @intCast(i);
-            h.* = try g.expr(3);
+            kind.* = try g.pick(HelperKind);
+            g.only_a = true;
+            const default = try g.expr(2);
+            g.only_a = false;
+            h.* = .{ .kind = kind.*, .body = try g.expr(3), .default = default };
         }
         g.in_helper = false;
         g.nhelpers = @intCast(helpers.len);
         const init = try g.a.alloc(Int, try g.tc.int(u8, 1, max_locals));
         for (init) |*v| v.* = try g.literal();
         g.nlocals = @intCast(init.len);
+        const arrays = try g.a.alloc([3]Int, try g.tc.int(u8, 0, 3));
+        for (arrays) |*arr| for (arr) |*v| {
+            v.* = try g.literal();
+        };
+        g.narrays = @intCast(arrays.len);
+        const boxes = try g.a.alloc(Int, try g.tc.int(u8, 0, 2));
+        for (boxes) |*v| v.* = try g.literal();
+        g.nboxes = @intCast(boxes.len);
         const context = try g.pick(Context);
         g.can_return = switch (context) {
             .top, .block => false,
             .method, .params, .typed, .lambda => true,
         };
-        return .{ .helpers = helpers, .init = init, .body = try g.block(8), .context = context };
+        return .{
+            .helpers = helpers,
+            .init = init,
+            .body = try g.block(8),
+            .context = context,
+            .arrays = arrays,
+            .boxes = boxes,
+        };
+    }
+
+    fn array(g: *Gen) !u8 {
+        return g.tc.int(u8, 0, g.narrays - 1);
+    }
+
+    fn box(g: *Gen) !u8 {
+        return g.tc.int(u8, 0, g.nboxes - 1);
+    }
+
+    fn index(g: *Gen) !i8 {
+        return g.tc.int(i8, -3, 2);
     }
 };
 
@@ -300,6 +429,11 @@ const Printer = struct {
     a: std.mem.Allocator,
     /// What `return` says: in a method, the program's answer.
     ret: []const u8 = "return",
+    helpers: []const Helper = &.{},
+    /// The typed context: its arrays are `Array[Integer]` and its boxes `TBox`,
+    /// whose `x` is an Integer.
+    typed: bool = false,
+    box_class: []const u8 = "Box",
 
     fn p(pr: *Printer, comptime fmt: []const u8, args: anytype) !void {
         try pr.out.print(pr.a, fmt, args);
@@ -381,9 +515,23 @@ const Printer = struct {
             },
             .call => |c| {
                 try pr.p("h{d}(", .{c.h});
+                if (c.splat) try pr.p("*[", .{});
                 try pr.expr(c.l);
-                try pr.p(", ", .{});
-                try pr.expr(c.r);
+                if (c.r) |r| {
+                    try pr.p(", {s}", .{if (pr.helpers[c.h].kind == .keyword) "b: " else ""});
+                    try pr.expr(r);
+                }
+                if (c.splat) try pr.p("]", .{});
+                try pr.p(")", .{});
+                if (c.block) |b| {
+                    try pr.p(" {{ |k{d}, k{d}| ", .{ b.depth, b.depth + 1 });
+                    try pr.expr(b.body);
+                    try pr.p(" }}", .{});
+                }
+            },
+            .gc => |inner| {
+                try pr.p("(GC.start; ", .{});
+                try pr.expr(inner);
                 try pr.p(")", .{});
             },
             .assign => |x| {
@@ -396,6 +544,19 @@ const Printer = struct {
                 try pr.expr(x.body);
                 try pr.p(" }}.call(", .{});
                 try pr.expr(x.arg);
+                try pr.p(")", .{});
+            },
+            .aref => |x| try pr.p("a{d}[{d}]", .{ x.a, x.k }),
+            .asize => |a| try pr.p("a{d}.size", .{a}),
+            .aset => |x| {
+                try pr.p("(a{d}[{d}] = ", .{ x.a, x.k });
+                try pr.expr(x.e);
+                try pr.p(")", .{});
+            },
+            .bget => |b| try pr.p("b{d}.x", .{b}),
+            .bset => |x| {
+                try pr.p("(b{d}.x = ", .{x.b});
+                try pr.expr(x.e);
                 try pr.p(")", .{});
             },
         }
@@ -547,6 +708,35 @@ const Printer = struct {
                 try pr.p("{s} if ", .{pr.ret});
                 try pr.cond(c);
             },
+            .apush => |x| {
+                try pr.p("a{d} << ", .{x.a});
+                try pr.expr(x.e);
+            },
+            .aassign => |x| switch (x.src) {
+                .alias => |src| try pr.p("a{d} = a{d}", .{ x.dst, src }),
+                .dup => |src| try pr.p("a{d} = a{d}.dup", .{ x.dst, src }),
+                .new => |es| {
+                    try pr.p("a{d} = [", .{x.dst});
+                    for (es, 0..) |e, i| {
+                        if (i > 0) try pr.p(", ", .{});
+                        try pr.expr(e);
+                    }
+                    try pr.p("]", .{});
+                },
+            },
+            .bassign => |x| switch (x.src) {
+                .alias => |src| try pr.p("b{d} = b{d}", .{ x.dst, src }),
+                .new => |e| {
+                    try pr.p("b{d} = {s}.new(", .{ x.dst, pr.box_class });
+                    try pr.expr(e);
+                    try pr.p(")", .{});
+                },
+            },
+            .amap => |x| {
+                try pr.p("a{d}.map! {{ |k{d}| ", .{ x.a, x.depth });
+                try pr.expr(x.body);
+                try pr.p(" }}", .{});
+            },
             .each => |x| {
                 try pr.p("[", .{});
                 for (x.items, 0..) |e, i| {
@@ -573,6 +763,32 @@ const Printer = struct {
         for (0..n) |i| try pr.p("{s}v{d}", .{ if (i > 0) ", " else "", i });
     }
 
+    /// What the program answers with: its locals, arrays and boxes' `x`.
+    fn answer(pr: *Printer, prog: Program) !void {
+        try pr.locals(prog.init.len);
+        for (0..prog.arrays.len) |j| try pr.p(", a{d}", .{j});
+        for (0..prog.boxes.len) |j| try pr.p(", b{d}.x", .{j});
+    }
+
+    fn heapInits(pr: *Printer, prog: Program, ind: usize) !void {
+        for (prog.arrays, 0..) |arr, j| {
+            try pr.indent(ind);
+            try pr.p("a{d} = [", .{j});
+            for (arr, 0..) |v, i| {
+                if (i > 0) try pr.p(", ", .{});
+                try pr.lit(v);
+            }
+            // A typed array checks every store.
+            try pr.p("]{s}\n", .{if (pr.typed) " #: Array[Integer]" else ""});
+        }
+        for (prog.boxes, 0..) |v, j| {
+            try pr.indent(ind);
+            try pr.p("b{d} = {s}.new(", .{ j, pr.box_class });
+            try pr.lit(v);
+            try pr.p(")\n", .{});
+        }
+    }
+
     fn inits(pr: *Printer, init: []const Int, ind: usize) !void {
         for (init, 0..) |v, i| {
             try pr.indent(ind);
@@ -583,23 +799,55 @@ const Printer = struct {
     }
 
     fn program(pr: *Printer, prog: Program) !void {
+        pr.helpers = prog.helpers;
+        try pr.p(
+            \\class Box
+            \\  attr_accessor :x
+            \\  def initialize(x) = @x = x
+            \\end
+            \\class TBox
+            \\  #: Integer
+            \\  attr_accessor :x
+            \\  def initialize(x) = @x = x
+            \\end
+            \\
+        , .{});
+        pr.typed = prog.context == .typed;
+        if (pr.typed) pr.box_class = "TBox";
         for (prog.helpers, 0..) |h, i| {
-            try pr.p("def h{d}(a, b)\n  ", .{i});
-            try pr.expr(h);
-            try pr.p("\nend\n", .{});
+            switch (h.kind) {
+                .plain, .yielder => try pr.p("def h{d}(a, b)\n", .{i}),
+                .optional, .keyword => {
+                    try pr.p("def h{d}(a, b{s}", .{ i, if (h.kind == .optional) " = " else ": " });
+                    try pr.expr(h.default);
+                    try pr.p(")\n", .{});
+                },
+                .splat => try pr.p("def h{d}(*r)\n  a, b = r\n", .{i}),
+            }
+            if (h.kind == .yielder) {
+                try pr.p("  yield(a, b)\n", .{});
+            } else {
+                try pr.p("  ", .{});
+                try pr.expr(h.body);
+                try pr.p("\n", .{});
+            }
+            try pr.p("end\n", .{});
         }
         const n = prog.init.len;
         if (prog.context != .lambda) {
-            var ret: std.ArrayList(u8) = .empty;
-            try ret.appendSlice(pr.a, "return [");
-            for (0..n) |i| try ret.print(pr.a, "{s}v{d}", .{ if (i > 0) ", " else "", i });
-            try ret.append(pr.a, ']');
-            pr.ret = ret.items;
+            const body = pr.out;
+            pr.out = .empty;
+            try pr.p("return [", .{});
+            try pr.answer(prog);
+            try pr.p("]", .{});
+            pr.ret = pr.out.items;
+            pr.out = body;
         }
         switch (prog.context) {
             .top, .block, .lambda => {
                 try pr.p("begin\n", .{});
                 try pr.inits(prog.init, 1);
+                try pr.heapInits(prog, 1);
                 switch (prog.context) {
                     .top => try pr.stmts(prog.body, 1),
                     .block => {
@@ -614,14 +862,14 @@ const Printer = struct {
                     },
                 }
                 try pr.p("  [", .{});
-                try pr.locals(n);
+                try pr.answer(prog);
                 try pr.p("].inspect\n", .{});
             },
             .method, .params, .typed => {
                 if (prog.context == .typed) {
                     try pr.p("#: (", .{});
                     for (0..n) |i| try pr.p("{s}Integer", .{if (i > 0) ", " else ""});
-                    try pr.p(") -> Array[Integer]\n", .{});
+                    try pr.p(") -> Array[{s}]\n", .{if (prog.arrays.len + prog.boxes.len > 0) "untyped" else "Integer"});
                 }
                 try pr.p("def run_case", .{});
                 if (prog.context == .method) {
@@ -632,9 +880,10 @@ const Printer = struct {
                     try pr.locals(n);
                     try pr.p(")\n", .{});
                 }
+                try pr.heapInits(prog, 1);
                 try pr.stmts(prog.body, 1);
                 try pr.p("  [", .{});
-                try pr.locals(n);
+                try pr.answer(prog);
                 try pr.p("]\nend\nbegin\n  run_case", .{});
                 if (prog.context != .method) {
                     try pr.p("(", .{});
@@ -663,13 +912,45 @@ const Printer = struct {
 const Eval = struct {
     prog: *const Program,
     locals: []Int,
-    params: [8]Int = undefined,
+    params: [16]Int = undefined,
     /// The locals a method's last `return` answered with, which an `ensure`
     /// running after it cannot change.
     returned: [max_locals]Int = undefined,
     args: [2]Int = undefined,
+    mem: std.mem.Allocator,
+    /// Every array made, by identity; `alocals[j]` is the one `a<j>` holds.
+    heap: std.ArrayList(std.ArrayList(Int)) = .empty,
+    alocals: [4]usize = undefined,
+    /// Every box made; `blocals[j]` is the one `b<j>` holds.
+    box_heap: std.ArrayList(Int) = .empty,
+    blocals: [4]usize = undefined,
+    /// A `return` builds its Array then: of the same arrays, which can still
+    /// change, and of the boxes' `x` as they were.
+    returned_arrays: [4]usize = undefined,
+    returned_boxes: [4]Int = undefined,
 
-    const Error = error{ ZeroDivision, Overflow };
+    const Error = error{ ZeroDivision, Overflow, OutOfMemory };
+
+    fn arrayOf(ev: *Eval, j: u8) *std.ArrayList(Int) {
+        return &ev.heap.items[ev.alocals[j]];
+    }
+
+    fn newArray(ev: *Eval, items: []const Int) Error!usize {
+        var arr: std.ArrayList(Int) = .empty;
+        try arr.appendSlice(ev.mem, items);
+        try ev.heap.append(ev.mem, arr);
+        return ev.heap.items.len - 1;
+    }
+
+    fn newBox(ev: *Eval, x: Int) Error!usize {
+        try ev.box_heap.append(ev.mem, x);
+        return ev.box_heap.items.len - 1;
+    }
+
+    /// Ruby's index `k` into an array of `len`, which is at least three long.
+    fn slot(len: usize, k: i8) usize {
+        return if (k < 0) len - @as(usize, @intCast(-k)) else @intCast(k);
+    }
     const Flow = enum { normal, brk, nxt, ret };
 
     fn shift(l: Int, r: Int) Error!Int {
@@ -712,6 +993,17 @@ const Eval = struct {
         };
     }
 
+    /// A helper is a method of its own: its arguments and block parameters
+    /// are not ours.
+    fn inHelper(ev: *Eval, args: [2]Int, e: *const Expr) Error!Int {
+        const saved_args = ev.args;
+        const saved_params = ev.params;
+        defer ev.args = saved_args;
+        defer ev.params = saved_params;
+        ev.args = args;
+        return ev.expr(e);
+    }
+
     fn expr(ev: *Eval, e: *const Expr) Error!Int {
         const m = std.math;
         return switch (e.*) {
@@ -746,16 +1038,19 @@ const Eval = struct {
                 return if (x.max) @max(l, r) else @min(l, r);
             },
             .call => |c| {
-                const l = try ev.expr(c.l);
-                const r = try ev.expr(c.r);
-                // A helper is a method of its own: its block parameters are not ours.
-                const saved_args = ev.args;
-                const saved_params = ev.params;
-                defer ev.args = saved_args;
-                defer ev.params = saved_params;
-                ev.args = .{ l, r };
-                return ev.expr(ev.prog.helpers[c.h]);
+                const helper = ev.prog.helpers[c.h];
+                const a = try ev.expr(c.l);
+                const b = if (c.r) |r| try ev.expr(r) else try ev.inHelper(.{ a, 0 }, helper.default);
+                // `yield(a, b)` runs the block where it was written, among the
+                // caller's locals and parameters.
+                if (c.block) |blk| {
+                    ev.params[blk.depth] = a;
+                    ev.params[blk.depth + 1] = b;
+                    return ev.expr(blk.body);
+                }
+                return ev.inHelper(.{ a, b }, helper.body);
             },
+            .gc => |inner| ev.expr(inner),
             .assign => |x| {
                 const v = try ev.expr(x.e);
                 ev.locals[x.v] = v;
@@ -764,6 +1059,25 @@ const Eval = struct {
             .lambda => |x| {
                 ev.params[x.depth] = try ev.expr(x.arg);
                 return ev.expr(x.body);
+            },
+            .aref => |x| {
+                const arr = ev.arrayOf(x.a);
+                return arr.items[slot(arr.items.len, x.k)];
+            },
+            .asize => |a| @intCast(ev.arrayOf(a).items.len),
+            .aset => |x| {
+                const id = ev.alocals[x.a];
+                const v = try ev.expr(x.e);
+                const arr = &ev.heap.items[id];
+                arr.items[slot(arr.items.len, x.k)] = v;
+                return v;
+            },
+            .bget => |b| ev.box_heap.items[ev.blocals[b]],
+            .bset => |x| {
+                const id = ev.blocals[x.b];
+                const v = try ev.expr(x.e);
+                ev.box_heap.items[id] = v;
+                return v;
             },
         };
     }
@@ -870,7 +1184,37 @@ const Eval = struct {
             .next => |c| if (try ev.cond(c)) return .nxt,
             .@"return" => |c| if (try ev.cond(c)) {
                 @memcpy(ev.returned[0..ev.locals.len], ev.locals);
+                ev.returned_arrays = ev.alocals;
+                for (0..ev.prog.boxes.len) |j| ev.returned_boxes[j] = ev.box_heap.items[ev.blocals[j]];
                 return .ret;
+            },
+            .apush => |x| {
+                const id = ev.alocals[x.a];
+                const v = try ev.expr(x.e);
+                try ev.heap.items[id].append(ev.mem, v);
+            },
+            .aassign => |x| ev.alocals[x.dst] = switch (x.src) {
+                .alias => |src| ev.alocals[src],
+                .dup => |src| try ev.newArray(ev.arrayOf(src).items),
+                .new => |es| blk: {
+                    var vals: [3]Int = undefined;
+                    for (es, &vals) |e, *v| v.* = try ev.expr(e);
+                    break :blk try ev.newArray(&vals);
+                },
+            },
+            .bassign => |x| ev.blocals[x.dst] = switch (x.src) {
+                .alias => |src| ev.blocals[src],
+                .new => |e| try ev.newBox(try ev.expr(e)),
+            },
+            // As CRuby's map! does: each element and the length read afresh.
+            .amap => |x| {
+                const id = ev.alocals[x.a];
+                var i: usize = 0;
+                while (i < ev.heap.items[id].items.len) : (i += 1) {
+                    ev.params[x.depth] = ev.heap.items[id].items[i];
+                    const v = try ev.expr(x.body);
+                    ev.heap.items[id].items[i] = v;
+                }
             },
         }
         return .normal;
@@ -880,16 +1224,31 @@ const Eval = struct {
 /// What the program answers: the inspected locals, or the error it raised.
 fn expected(a: std.mem.Allocator, prog: *const Program) !?[]const u8 {
     const locals = try a.dupe(Int, prog.init);
-    var ev: Eval = .{ .prog = prog, .locals = locals };
+    var ev: Eval = .{ .prog = prog, .locals = locals, .mem = a };
+    for (prog.arrays, 0..) |arr, j| ev.alocals[j] = try ev.newArray(&arr);
+    for (prog.boxes, 0..) |x, j| ev.blocals[j] = try ev.newBox(x);
     const flow = ev.stmts(prog.body) catch |err| switch (err) {
         error.ZeroDivision => return "ZeroDivisionError",
         error.Overflow => return null,
+        error.OutOfMemory => return error.OutOfMemory,
     };
+    // A lambda's `return` leaves the lambda; the locals are read after.
+    const returned = flow == .ret and prog.context != .lambda;
     var out: std.ArrayList(u8) = .empty;
     try out.append(a, '[');
-    // A lambda's `return` leaves the lambda; the locals are read after.
-    const answer = if (flow == .ret and prog.context != .lambda) ev.returned[0..locals.len] else locals;
-    for (answer, 0..) |v, i| try out.print(a, "{s}{d}", .{ if (i > 0) ", " else "", v });
+    for (if (returned) ev.returned[0..locals.len] else locals, 0..) |v, i| {
+        try out.print(a, "{s}{d}", .{ if (i > 0) ", " else "", v });
+    }
+    for (0..prog.arrays.len) |j| {
+        try out.appendSlice(a, ", [");
+        const id = if (returned) ev.returned_arrays[j] else ev.alocals[j];
+        for (ev.heap.items[id].items, 0..) |v, i| try out.print(a, "{s}{d}", .{ if (i > 0) ", " else "", v });
+        try out.append(a, ']');
+    }
+    for (0..prog.boxes.len) |j| {
+        const x = if (returned) ev.returned_boxes[j] else ev.box_heap.items[ev.blocals[j]];
+        try out.print(a, ", {d}", .{x});
+    }
     try out.append(a, ']');
     return out.items;
 }
