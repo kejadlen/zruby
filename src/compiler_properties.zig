@@ -23,13 +23,26 @@ const Int = i128;
 /// More than the interpreter's 16 allocatable registers.
 const max_locals = 24;
 
-const Unary = enum { neg, inv, abs, succ, pred };
+const Unary = enum { neg, inv, abs, succ, pred, to_i, to_f, floor, ceil, round };
+
+/// A Ruby number: an Integer, as far as `Int` reaches, or a Float.
+const Num = union(enum) {
+    int: Int,
+    float: f64,
+
+    fn toFloat(n: Num) f64 {
+        return switch (n) {
+            .int => |i| @floatFromInt(i),
+            .float => |x| x,
+        };
+    }
+};
 const BinOp = enum { add, sub, mul, div, mod, band, bor, bxor, shl, shr, cmp };
 const CmpOp = enum { lt, le, gt, ge, eq, ne };
 const Pred = enum { zero, even, odd, positive, negative };
 
 const Expr = union(enum) {
-    lit: Int,
+    lit: Num,
     /// `v<n>`
     local: u8,
     /// `k<n>`, the parameter of the block `n` deep.
@@ -125,16 +138,26 @@ const Helper = struct {
 
 const Program = struct {
     helpers: []const Helper,
-    init: []const Int,
+    init: []const Num,
     body: []const Stmt,
     context: Context,
     /// The arrays `a0`... start as, and the `x` the boxes `b0`... start with.
-    arrays: []const [3]Int,
-    boxes: []const Int,
+    arrays: []const [3]Num,
+    boxes: []const Num,
 };
 
 const op_assign_ops = [_]BinOp{ .add, .sub, .mul, .div, .mod, .band, .bor, .bxor, .shl, .shr };
 
+/// Float values where formatting, rounding and Integer conversion change
+/// behavior.
+const float_edges = [_]f64{
+    0.0,                     -0.0,                   0.1,                 0.5,
+    -0.5,                    2.5,                    0.49999999999999994, 1e15,
+    1e16,                    0x1p53,                 0x1p53 + 2.0,        0x1p62,
+    0x1p63,                  0x1p64,                 1e300,               5e-324,
+    2.2250738585072014e-308, 1.7976931348623157e308, 4503599627370497.0,  1e-5,
+    std.math.inf(f64),       -std.math.inf(f64),     std.math.nan(f64),
+};
 /// Fixnum and machine-word edges, where fast paths hand off to Bignum.
 const edges = [_]Int{
     0,       1,          -1,             2,
@@ -161,6 +184,9 @@ const Gen = struct {
     loops: u8 = 0,
     stmts_left: u16 = 40,
     can_return: bool = false,
+    /// Float literals and `to_f`. Off in the typed context, where a Float in
+    /// an Integer slot is a fatal error rather than an exception.
+    floats: bool = true,
     narrays: u8 = 0,
     nboxes: u8 = 0,
 
@@ -174,11 +200,20 @@ const Gen = struct {
         return @fromBackingInt(@intCast(try g.tc.int(u8, 0, @typeInfo(E).@"enum".field_names.len - 1)));
     }
 
-    fn literal(g: *Gen) !Int {
-        return switch (try g.tc.int(u8, 0, 2)) {
+    fn literal(g: *Gen) !Num {
+        if (g.floats and try g.tc.int(u8, 0, 5) == 0) return .{ .float = try g.floatLiteral() };
+        return .{ .int = switch (try g.tc.int(u8, 0, 2)) {
             0 => try g.tc.int(i64, -10, 10),
             1 => edges[try g.tc.int(usize, 0, edges.len - 1)],
             else => try g.tc.int(Int, -(1 << 70), 1 << 70),
+        } };
+    }
+
+    fn floatLiteral(g: *Gen) !f64 {
+        return switch (try g.tc.int(u8, 0, 2)) {
+            0 => @as(f64, @floatFromInt(try g.tc.int(i64, -20, 20))) / 4.0,
+            1 => float_edges[try g.tc.int(usize, 0, float_edges.len - 1)],
+            else => @bitCast(try g.tc.int(u64, 0, std.math.maxInt(u64))),
         };
     }
 
@@ -199,7 +234,7 @@ const Gen = struct {
         if (depth == 0 or try g.tc.int(u8, 0, 2) == 0) return g.leaf();
         const d = depth - 1;
         switch (try g.tc.int(u8, 0, 11)) {
-            0 => return g.new(Expr{ .unary = .{ .op = try g.pick(Unary), .e = try g.expr(d) } }),
+            0 => return g.new(Expr{ .unary = .{ .op = try g.unaryOp(), .e = try g.expr(d) } }),
             7 => return g.new(Expr{ .gc = try g.expr(d) }),
             8 => if (!g.in_helper) switch (try g.tc.int(u8, 0, 2)) {
                 0 => if (g.narrays > 0) return g.new(Expr{ .aref = .{ .a = try g.array(), .k = try g.index() } }),
@@ -370,6 +405,9 @@ const Gen = struct {
     }
 
     fn program(g: *Gen) !Program {
+        // First, so the typed context can turn Floats off before any are drawn.
+        const context = try g.pick(Context);
+        g.floats = context != .typed;
         const n = try g.tc.int(u8, 0, 3);
         const helpers = try g.a.alloc(Helper, n);
         const kinds = try g.a.alloc(HelperKind, n);
@@ -385,18 +423,17 @@ const Gen = struct {
         }
         g.in_helper = false;
         g.nhelpers = @intCast(helpers.len);
-        const init = try g.a.alloc(Int, try g.tc.int(u8, 1, max_locals));
+        const init = try g.a.alloc(Num, try g.tc.int(u8, 1, max_locals));
         for (init) |*v| v.* = try g.literal();
         g.nlocals = @intCast(init.len);
-        const arrays = try g.a.alloc([3]Int, try g.tc.int(u8, 0, 3));
+        const arrays = try g.a.alloc([3]Num, try g.tc.int(u8, 0, 3));
         for (arrays) |*arr| for (arr) |*v| {
             v.* = try g.literal();
         };
         g.narrays = @intCast(arrays.len);
-        const boxes = try g.a.alloc(Int, try g.tc.int(u8, 0, 2));
+        const boxes = try g.a.alloc(Num, try g.tc.int(u8, 0, 2));
         for (boxes) |*v| v.* = try g.literal();
         g.nboxes = @intCast(boxes.len);
-        const context = try g.pick(Context);
         g.can_return = switch (context) {
             .top, .block => false,
             .method, .params, .typed, .lambda => true,
@@ -409,6 +446,11 @@ const Gen = struct {
             .arrays = arrays,
             .boxes = boxes,
         };
+    }
+
+    fn unaryOp(g: *Gen) !Unary {
+        const op = try g.pick(Unary);
+        return if (op == .to_f and !g.floats) .neg else op;
     }
 
     fn array(g: *Gen) !u8 {
@@ -463,9 +505,23 @@ const Printer = struct {
         if (v < 0) try pr.p("({d})", .{v}) else try pr.p("{d}", .{v});
     }
 
+    /// A Float as Ruby source that reads back as the same double.
+    fn num(pr: *Printer, v: Num) !void {
+        const f = switch (v) {
+            .int => |i| return pr.lit(i),
+            .float => |f| f,
+        };
+        if (std.math.isNan(f)) return pr.p("Float::NAN", .{});
+        if (std.math.isInf(f)) return pr.p("{s}", .{if (f < 0) "(-Float::INFINITY)" else "Float::INFINITY"});
+        const neg = std.math.signbit(f);
+        if (neg) try pr.p("(", .{});
+        try inspectFloat(pr.a, &pr.out, f);
+        if (neg) try pr.p(")", .{});
+    }
+
     fn expr(pr: *Printer, e: *const Expr) anyerror!void {
         switch (e.*) {
-            .lit => |v| try pr.lit(v),
+            .lit => |v| try pr.num(v),
             .local => |v| try pr.p("v{d}", .{v}),
             .param => |k| try pr.p("k{d}", .{k}),
             .arg => |x| try pr.p("{s}", .{if (x == 0) "a" else "b"}),
@@ -478,10 +534,8 @@ const Printer = struct {
                 }
                 try pr.expr(u.e);
                 switch (u.op) {
-                    .abs => try pr.p(".abs", .{}),
-                    .succ => try pr.p(".succ", .{}),
-                    .pred => try pr.p(".pred", .{}),
-                    else => {},
+                    .neg, .inv => {},
+                    else => try pr.p(".{t}", .{u.op}),
                 }
                 try pr.p(")", .{});
             },
@@ -776,7 +830,7 @@ const Printer = struct {
             try pr.p("a{d} = [", .{j});
             for (arr, 0..) |v, i| {
                 if (i > 0) try pr.p(", ", .{});
-                try pr.lit(v);
+                try pr.num(v);
             }
             // A typed array checks every store.
             try pr.p("]{s}\n", .{if (pr.typed) " #: Array[Integer]" else ""});
@@ -784,16 +838,16 @@ const Printer = struct {
         for (prog.boxes, 0..) |v, j| {
             try pr.indent(ind);
             try pr.p("b{d} = {s}.new(", .{ j, pr.box_class });
-            try pr.lit(v);
+            try pr.num(v);
             try pr.p(")\n", .{});
         }
     }
 
-    fn inits(pr: *Printer, init: []const Int, ind: usize) !void {
+    fn inits(pr: *Printer, init: []const Num, ind: usize) !void {
         for (init, 0..) |v, i| {
             try pr.indent(ind);
             try pr.p("v{d} = ", .{i});
-            try pr.lit(v);
+            try pr.num(v);
             try pr.p("\n", .{});
         }
     }
@@ -889,7 +943,7 @@ const Printer = struct {
                     try pr.p("(", .{});
                     for (prog.init, 0..) |v, i| {
                         if (i > 0) try pr.p(", ", .{});
-                        try pr.lit(v);
+                        try pr.num(v);
                     }
                     try pr.p(")", .{});
                 }
@@ -897,8 +951,8 @@ const Printer = struct {
             },
         }
         try pr.p(
-            \\rescue ZeroDivisionError
-            \\  "ZeroDivisionError"
+            \\rescue ZeroDivisionError, NoMethodError, TypeError, FloatDomainError => e
+            \\  e.class.name
             \\rescue Exception => e
             \\  "raised #{{e.class}}: #{{e.message}}"
             \\end
@@ -911,38 +965,41 @@ const Printer = struct {
 /// in an `Int`.
 const Eval = struct {
     prog: *const Program,
-    locals: []Int,
-    params: [16]Int = undefined,
+    locals: []Num,
+    params: [16]Num = undefined,
     /// The locals a method's last `return` answered with, which an `ensure`
     /// running after it cannot change.
-    returned: [max_locals]Int = undefined,
-    args: [2]Int = undefined,
+    returned: [max_locals]Num = undefined,
+    args: [2]Num = undefined,
     mem: std.mem.Allocator,
     /// Every array made, by identity; `alocals[j]` is the one `a<j>` holds.
-    heap: std.ArrayList(std.ArrayList(Int)) = .empty,
+    heap: std.ArrayList(std.ArrayList(Num)) = .empty,
     alocals: [4]usize = undefined,
     /// Every box made; `blocals[j]` is the one `b<j>` holds.
-    box_heap: std.ArrayList(Int) = .empty,
+    box_heap: std.ArrayList(Num) = .empty,
     blocals: [4]usize = undefined,
     /// A `return` builds its Array then: of the same arrays, which can still
     /// change, and of the boxes' `x` as they were.
     returned_arrays: [4]usize = undefined,
-    returned_boxes: [4]Int = undefined,
+    returned_boxes: [4]Num = undefined,
 
-    const Error = error{ ZeroDivision, Overflow, OutOfMemory };
+    /// Ruby exceptions by class, and `Overflow`, which is the evaluator giving
+    /// up: a value past `Int`, or a case it does not model (NaN under `<=>`).
+    const Error = error{ ZeroDivision, NoMethod, Type, FloatDomain, Overflow, OutOfMemory };
+    const Flow = enum { normal, brk, nxt, ret };
 
-    fn arrayOf(ev: *Eval, j: u8) *std.ArrayList(Int) {
+    fn arrayOf(ev: *Eval, j: u8) *std.ArrayList(Num) {
         return &ev.heap.items[ev.alocals[j]];
     }
 
-    fn newArray(ev: *Eval, items: []const Int) Error!usize {
-        var arr: std.ArrayList(Int) = .empty;
+    fn newArray(ev: *Eval, items: []const Num) Error!usize {
+        var arr: std.ArrayList(Num) = .empty;
         try arr.appendSlice(ev.mem, items);
         try ev.heap.append(ev.mem, arr);
         return ev.heap.items.len - 1;
     }
 
-    fn newBox(ev: *Eval, x: Int) Error!usize {
+    fn newBox(ev: *Eval, x: Num) Error!usize {
         try ev.box_heap.append(ev.mem, x);
         return ev.box_heap.items.len - 1;
     }
@@ -951,7 +1008,6 @@ const Eval = struct {
     fn slot(len: usize, k: i8) usize {
         return if (k < 0) len - @as(usize, @intCast(-k)) else @intCast(k);
     }
-    const Flow = enum { normal, brk, nxt, ret };
 
     fn shift(l: Int, r: Int) Error!Int {
         if (r >= 0) {
@@ -972,7 +1028,56 @@ const Eval = struct {
         return if (rem != 0 and (rem < 0) != (r < 0)) rem + r else rem;
     }
 
-    fn bin(op: BinOp, l: Int, r: Int) Error!Int {
+    /// CRuby's flodivmod, for the modulus alone.
+    fn floMod(x: f64, y: f64) Error!f64 {
+        if (std.math.isNan(y)) return y;
+        if (y == 0.0) return error.ZeroDivision;
+        var mod = if (x == 0.0 or (std.math.isInf(y) and !std.math.isInf(x))) x else @rem(x, y);
+        if (y * mod < 0) mod += y;
+        return mod;
+    }
+
+    /// A Float to an Integer the way `round` (or `to_i`, `floor`, `ceil`)
+    /// rounds it.
+    fn floatToInt(f: f64, comptime how: enum { trunc, floor, ceil, round }) Error!Int {
+        if (std.math.isNan(f) or std.math.isInf(f)) return error.FloatDomain;
+        const t = switch (how) {
+            .trunc => @trunc(f),
+            .floor => @floor(f),
+            .ceil => @ceil(f),
+            .round => @round(f),
+        };
+        if (@abs(t) >= 0x1p126) return error.Overflow;
+        return @intFromFloat(t);
+    }
+
+    /// An Integer and a Float compare exactly, as Ruby does, not after the
+    /// Integer is rounded to a Float. Null when the Float is NaN.
+    fn orderIntFloat(i: Int, f: f64) ?std.math.Order {
+        if (std.math.isNan(f)) return null;
+        if (std.math.isInf(f)) return if (f > 0) .lt else .gt;
+        const fl = @floor(f);
+        if (fl >= 0x1p127) return .lt;
+        if (fl < -0x1p127) return .gt;
+        const fi: Int = @intFromFloat(fl);
+        if (i != fi) return std.math.order(i, fi);
+        return if (f > fl) .lt else .eq;
+    }
+
+    fn order(l: Num, r: Num) ?std.math.Order {
+        return switch (l) {
+            .int => |x| switch (r) {
+                .int => |y| std.math.order(x, y),
+                .float => |y| orderIntFloat(x, y),
+            },
+            .float => |x| switch (r) {
+                .int => |y| if (orderIntFloat(y, x)) |o| o.invert() else null,
+                .float => |y| if (std.math.isNan(x) or std.math.isNan(y)) null else std.math.order(x, y),
+            },
+        };
+    }
+
+    fn binInt(op: BinOp, l: Int, r: Int) Error!Int {
         const m = std.math;
         return switch (op) {
             .add => m.add(Int, l, r) catch error.Overflow,
@@ -993,9 +1098,66 @@ const Eval = struct {
         };
     }
 
+    fn bin(op: BinOp, l: Num, r: Num) Error!Num {
+        if (l == .int and r == .int) return .{ .int = try binInt(op, l.int, r.int) };
+        switch (op) {
+            // A Float has no bitwise operators, and an Integer's refuse one.
+            .band, .bor, .bxor => return if (l == .float) error.NoMethod else error.Type,
+            // An Integer shifts by a Float's truncation.
+            .shl, .shr => {
+                if (l == .float) return error.NoMethod;
+                const f = r.float;
+                if (std.math.isNan(f) or std.math.isInf(f)) return error.FloatDomain;
+                const k: Int = @intFromFloat(@max(-200.0, @min(200.0, @trunc(f))));
+                return .{ .int = try (if (op == .shl) shift(l.int, k) else shift(l.int, -k)) };
+            },
+            .cmp => return switch (order(l, r) orelse return error.Overflow) {
+                .lt => .{ .int = -1 },
+                .eq => .{ .int = 0 },
+                .gt => .{ .int = 1 },
+            },
+            else => {},
+        }
+        const x = l.toFloat();
+        const y = r.toFloat();
+        return .{ .float = switch (op) {
+            .add => x + y,
+            .sub => x - y,
+            .mul => x * y,
+            .div => x / y,
+            .mod => try floMod(x, y),
+            else => unreachable,
+        } };
+    }
+
+    fn unary(op: Unary, v: Num) Error!Num {
+        const m = std.math;
+        return switch (v) {
+            .int => |i| switch (op) {
+                .neg => .{ .int = m.negate(i) catch return error.Overflow },
+                .inv => .{ .int = ~i },
+                .abs => .{ .int = if (i < 0) m.negate(i) catch return error.Overflow else i },
+                .succ => .{ .int = m.add(Int, i, 1) catch return error.Overflow },
+                .pred => .{ .int = m.sub(Int, i, 1) catch return error.Overflow },
+                .to_f => .{ .float = @floatFromInt(i) },
+                .to_i, .floor, .ceil, .round => v,
+            },
+            .float => |f| switch (op) {
+                .neg => .{ .float = -f },
+                .abs => .{ .float = @abs(f) },
+                .inv, .succ, .pred => error.NoMethod,
+                .to_f => v,
+                .to_i => .{ .int = try floatToInt(f, .trunc) },
+                .floor => .{ .int = try floatToInt(f, .floor) },
+                .ceil => .{ .int = try floatToInt(f, .ceil) },
+                .round => .{ .int = try floatToInt(f, .round) },
+            },
+        };
+    }
+
     /// A helper is a method of its own: its arguments and block parameters
     /// are not ours.
-    fn inHelper(ev: *Eval, args: [2]Int, e: *const Expr) Error!Int {
+    fn inHelper(ev: *Eval, args: [2]Num, e: *const Expr) Error!Num {
         const saved_args = ev.args;
         const saved_params = ev.params;
         defer ev.args = saved_args;
@@ -1004,43 +1166,43 @@ const Eval = struct {
         return ev.expr(e);
     }
 
-    fn expr(ev: *Eval, e: *const Expr) Error!Int {
-        const m = std.math;
+    fn expr(ev: *Eval, e: *const Expr) Error!Num {
         return switch (e.*) {
             .lit => |v| v,
             .local => |v| ev.locals[v],
             .param => |k| ev.params[k],
             .arg => |x| ev.args[x],
-            .unary => |u| {
-                const v = try ev.expr(u.e);
-                return switch (u.op) {
-                    .neg => m.negate(v) catch error.Overflow,
-                    .inv => ~v,
-                    .abs => if (v < 0) m.negate(v) catch error.Overflow else v,
-                    .succ => m.add(Int, v, 1) catch error.Overflow,
-                    .pred => m.sub(Int, v, 1) catch error.Overflow,
-                };
-            },
+            .unary => |u| unary(u.op, try ev.expr(u.e)),
             .bin => |b| {
                 const l = try ev.expr(b.l);
                 return bin(b.op, l, try ev.expr(b.r));
             },
-            .pow => |x| {
-                const v = try ev.expr(x.e);
-                var res: Int = 1;
-                for (0..x.k) |_| res = m.mul(Int, res, v) catch return error.Overflow;
-                return res;
+            .pow => |x| switch (try ev.expr(x.e)) {
+                .int => |v| {
+                    var res: Int = 1;
+                    for (0..x.k) |_| res = std.math.mul(Int, res, v) catch return error.Overflow;
+                    return .{ .int = res };
+                },
+                // Past a square, Float#** is libm's pow, which this does not model.
+                .float => |f| switch (x.k) {
+                    0 => .{ .float = 1.0 },
+                    1 => .{ .float = f },
+                    2 => .{ .float = f * f },
+                    else => error.Overflow,
+                },
             },
             .cond => |c| if (try ev.cond(c.c)) ev.expr(c.t) else ev.expr(c.e),
+            // Array#max and #min keep the first of equal elements.
             .minmax => |x| {
                 const l = try ev.expr(x.l);
                 const r = try ev.expr(x.r);
-                return if (x.max) @max(l, r) else @min(l, r);
+                const o = order(r, l) orelse return error.Overflow;
+                return if (o == (if (x.max) std.math.Order.gt else .lt)) r else l;
             },
             .call => |c| {
                 const helper = ev.prog.helpers[c.h];
                 const a = try ev.expr(c.l);
-                const b = if (c.r) |r| try ev.expr(r) else try ev.inHelper(.{ a, 0 }, helper.default);
+                const b = if (c.r) |r| try ev.expr(r) else try ev.inHelper(.{ a, .{ .int = 0 } }, helper.default);
                 // `yield(a, b)` runs the block where it was written, among the
                 // caller's locals and parameters.
                 if (c.block) |blk| {
@@ -1064,7 +1226,7 @@ const Eval = struct {
                 const arr = ev.arrayOf(x.a);
                 return arr.items[slot(arr.items.len, x.k)];
             },
-            .asize => |a| @intCast(ev.arrayOf(a).items.len),
+            .asize => |a| .{ .int = @intCast(ev.arrayOf(a).items.len) },
             .aset => |x| {
                 const id = ev.alocals[x.a];
                 const v = try ev.expr(x.e);
@@ -1088,24 +1250,31 @@ const Eval = struct {
             .cmp => |x| {
                 const l = try ev.expr(x.l);
                 const r = try ev.expr(x.r);
+                // Against NaN only `!=` holds.
+                const o = order(l, r) orelse return x.op == .ne;
                 return switch (x.op) {
-                    .lt => l < r,
-                    .le => l <= r,
-                    .gt => l > r,
-                    .ge => l >= r,
-                    .eq => l == r,
-                    .ne => l != r,
+                    .lt => o == .lt,
+                    .le => o != .gt,
+                    .gt => o == .gt,
+                    .ge => o != .lt,
+                    .eq => o == .eq,
+                    .ne => o != .eq,
                 };
             },
-            .pred => |x| {
-                const v = try ev.expr(x.e);
-                return switch (x.p) {
+            .pred => |x| switch (try ev.expr(x.e)) {
+                .int => |v| switch (x.p) {
                     .zero => v == 0,
                     .even => v & 1 == 0,
                     .odd => v & 1 == 1,
                     .positive => v > 0,
                     .negative => v < 0,
-                };
+                },
+                .float => |f| switch (x.p) {
+                    .zero => f == 0,
+                    .even, .odd => error.NoMethod,
+                    .positive => f > 0,
+                    .negative => f < 0,
+                },
             },
             .not => |x| !try ev.cond(x),
             .logic => |x| if (x.@"and")
@@ -1131,16 +1300,17 @@ const Eval = struct {
                 ev.locals[x.v] = try bin(x.op, l, try ev.expr(x.e));
             },
             .multi => |x| {
-                var vals: [3]Int = undefined;
+                var vals: [3]Num = undefined;
                 for (x.es, 0..) |e, i| vals[i] = try ev.expr(e);
                 for (x.vs, 0..) |v, i| ev.locals[v] = vals[i];
             },
             .@"if" => |x| return ev.stmts(if (try ev.cond(x.c)) x.t else x.e),
+            // `when 1` is Integer#===, which is ==: 1.0 matches it.
             .case => |x| {
                 const v = try ev.expr(x.e);
-                for (x.whens) |w| {
-                    if (std.mem.indexOfScalar(Int, w.lits, v) != null) return ev.stmts(w.body);
-                }
+                for (x.whens) |w| for (w.lits) |l| {
+                    if (order(.{ .int = l }, v) == .eq) return ev.stmts(w.body);
+                };
                 return ev.stmts(x.els);
             },
             .@"while" => |x| {
@@ -1152,7 +1322,7 @@ const Eval = struct {
                 };
             },
             .each => |x| {
-                var items: [3]Int = undefined;
+                var items: [3]Num = undefined;
                 for (x.items, 0..) |e, i| items[i] = try ev.expr(e);
                 for (items[0..x.items.len]) |item| {
                     ev.params[x.depth] = item;
@@ -1172,7 +1342,7 @@ const Eval = struct {
                 }
                 // Overflow is the evaluator giving up, not a Ruby exception,
                 // so no `ensure` gets to discard it.
-                if (res) |_| {} else |err| if (err == error.Overflow) return err;
+                if (res) |_| {} else |err| if (err == error.Overflow or err == error.OutOfMemory) return err;
                 // An `ensure` that jumps discards the error or jump pending.
                 if (x.ensure) |e| switch (try ev.stmts(e)) {
                     .normal => {},
@@ -1197,7 +1367,7 @@ const Eval = struct {
                 .alias => |src| ev.alocals[src],
                 .dup => |src| try ev.newArray(ev.arrayOf(src).items),
                 .new => |es| blk: {
-                    var vals: [3]Int = undefined;
+                    var vals: [3]Num = undefined;
                     for (es, &vals) |e, *v| v.* = try ev.expr(e);
                     break :blk try ev.newArray(&vals);
                 },
@@ -1221,14 +1391,18 @@ const Eval = struct {
     }
 };
 
-/// What the program answers: the inspected locals, or the error it raised.
+/// What the program answers: the inspected locals, arrays and boxes, or the
+/// class of the exception it raised.
 fn expected(a: std.mem.Allocator, prog: *const Program) !?[]const u8 {
-    const locals = try a.dupe(Int, prog.init);
+    const locals = try a.dupe(Num, prog.init);
     var ev: Eval = .{ .prog = prog, .locals = locals, .mem = a };
     for (prog.arrays, 0..) |arr, j| ev.alocals[j] = try ev.newArray(&arr);
     for (prog.boxes, 0..) |x, j| ev.blocals[j] = try ev.newBox(x);
     const flow = ev.stmts(prog.body) catch |err| switch (err) {
         error.ZeroDivision => return "ZeroDivisionError",
+        error.NoMethod => return "NoMethodError",
+        error.Type => return "TypeError",
+        error.FloatDomain => return "FloatDomainError",
         error.Overflow => return null,
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -1237,20 +1411,74 @@ fn expected(a: std.mem.Allocator, prog: *const Program) !?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.append(a, '[');
     for (if (returned) ev.returned[0..locals.len] else locals, 0..) |v, i| {
-        try out.print(a, "{s}{d}", .{ if (i > 0) ", " else "", v });
+        if (i > 0) try out.appendSlice(a, ", ");
+        try inspectNum(a, &out, v);
     }
     for (0..prog.arrays.len) |j| {
         try out.appendSlice(a, ", [");
         const id = if (returned) ev.returned_arrays[j] else ev.alocals[j];
-        for (ev.heap.items[id].items, 0..) |v, i| try out.print(a, "{s}{d}", .{ if (i > 0) ", " else "", v });
+        for (ev.heap.items[id].items, 0..) |v, i| {
+            if (i > 0) try out.appendSlice(a, ", ");
+            try inspectNum(a, &out, v);
+        }
         try out.append(a, ']');
     }
     for (0..prog.boxes.len) |j| {
-        const x = if (returned) ev.returned_boxes[j] else ev.box_heap.items[ev.blocals[j]];
-        try out.print(a, ", {d}", .{x});
+        try out.appendSlice(a, ", ");
+        try inspectNum(a, &out, if (returned) ev.returned_boxes[j] else ev.box_heap.items[ev.blocals[j]]);
     }
     try out.append(a, ']');
     return out.items;
+}
+
+fn inspectNum(a: std.mem.Allocator, out: *std.ArrayList(u8), v: Num) !void {
+    switch (v) {
+        .int => |i| try out.print(a, "{d}", .{i}),
+        .float => |f| try inspectFloat(a, out, f),
+    }
+}
+
+/// Float#inspect, as CRuby's flo_to_s: the shortest digits that read back as
+/// `f`, fixed when the point falls inside them, or at most fifteen places past
+/// them or three before, and `d.ddde+XX` otherwise.
+fn inspectFloat(a: std.mem.Allocator, out: *std.ArrayList(u8), f: f64) !void {
+    if (std.math.isNan(f)) return out.appendSlice(a, "NaN");
+    if (std.math.isInf(f)) return out.appendSlice(a, if (f < 0) "-Infinity" else "Infinity");
+    var buf: [64]u8 = undefined;
+    var sci: []const u8 = try std.fmt.bufPrint(&buf, "{e}", .{f});
+    if (sci[0] == '-') {
+        try out.append(a, '-');
+        sci = sci[1..];
+    }
+    const e = std.mem.indexOfScalar(u8, sci, 'e').?;
+    const exp = try std.fmt.parseInt(i32, sci[e + 1 ..], 10);
+    var digits: [32]u8 = undefined;
+    var n: usize = 0;
+    for (sci[0..e]) |ch| if (ch != '.') {
+        digits[n] = ch;
+        n += 1;
+    };
+    const d = digits[0..n];
+    const decpt = exp + 1;
+    if (decpt > 0 and decpt < n) {
+        const p: usize = @intCast(decpt);
+        try out.appendSlice(a, d[0..p]);
+        try out.append(a, '.');
+        try out.appendSlice(a, d[p..]);
+    } else if (decpt > 0 and decpt <= 15) {
+        try out.appendSlice(a, d);
+        try out.appendNTimes(a, '0', @as(usize, @intCast(decpt)) - n);
+        try out.appendSlice(a, ".0");
+    } else if (decpt > -4 and decpt <= 0) {
+        try out.appendSlice(a, "0.");
+        try out.appendNTimes(a, '0', @intCast(-decpt));
+        try out.appendSlice(a, d);
+    } else {
+        try out.append(a, d[0]);
+        try out.append(a, '.');
+        try out.appendSlice(a, if (n > 1) d[1..] else "0");
+        try out.print(a, "e{c}{d:0>2}", .{ @as(u8, if (exp < 0) '-' else '+'), @abs(exp) });
+    }
 }
 
 fn agrees(vm: *Process, tc: *hegel.TestCase) !void {
