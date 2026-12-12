@@ -383,3 +383,57 @@ test "an SSA write after an earlier non-capturing block spill is synced before a
     );
     try testing.expectEqualStrings("[[1], [1], 2, 2, 3, 3, 2, 2, [7], [9]]", v.cast(RString).slice());
 }
+
+test "a block made after a lambda call keeps the lambda's write to a captured local" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def called_at_once
+        \\  v = 1
+        \\  -> { v = 7 }.call
+        \\  [].each { }
+        \\  v
+        \\end
+        \\def called_after_a_write
+        \\  v = 1
+        \\  l = -> { v = 7 }
+        \\  v = 2
+        \\  l.call
+        \\  [].each { }
+        \\  v
+        \\end
+        \\w = 1
+        \\-> { w = 7 }.call
+        \\[].each { }
+        \\def stored_on_the_other_branch flag
+        \\  v = 1
+        \\  if flag
+        \\    -> { }
+        \\  else
+        \\    -> { v = 7 }.call
+        \\  end
+        \\  v
+        \\end
+        \\def a_parameter v
+        \\  -> { v = 7 }.call
+        \\  [].each { }
+        \\  v
+        \\end
+        \\def lambda_in_a_branch flag
+        \\  v = 1
+        \\  if flag
+        \\    -> { v = 7 }.call
+        \\  end
+        \\  [].each { }
+        \\  v
+        \\end
+        \\[
+        \\  called_at_once, called_after_a_write, w,
+        \\  stored_on_the_other_branch(false), stored_on_the_other_branch(true),
+        \\  lambda_in_a_branch(true), lambda_in_a_branch(false), a_parameter(1),
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[7, 7, 7, 7, 1, 7, 1, 7]", v.cast(RString).slice());
+}

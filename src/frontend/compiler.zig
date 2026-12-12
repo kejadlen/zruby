@@ -8285,6 +8285,32 @@ test "begin-while with unconditionally terminating body returns cleanly" {
     try testing.expectEqualStrings("[42, 99]", v.cast(RString).slice());
 }
 
+test "begin-while with a conditional break before a begin/ensure compiles" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\x = true
+        \\a = (begin
+        \\  break :broke if x
+        \\  begin
+        \\  ensure
+        \\  end
+        \\end while false)
+        \\b = (begin
+        \\  break :broke unless x
+        \\  begin
+        \\  rescue
+        \\  end
+        \\end until true)
+        \\[a, b].inspect
+    );
+    try testing.expectEqualStrings("[:broke, nil]", v.cast(RString).slice());
+}
+
 test "Binding#dup and Binding#clone copy the binding and keep new locals separate" {
     const Process = @import("../process.zig").Process;
     const RString = @import("../string.zig").RString;

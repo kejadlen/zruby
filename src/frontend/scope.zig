@@ -1309,3 +1309,31 @@ test "instructions are numbered at push time" {
     try std.testing.expectEqual(1, b.id);
     try std.testing.expectEqual(2, c.id);
 }
+
+test "sealing a block survives the phis its own operands open on other blocks" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = std.testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\[].each do |k0|
+        \\  if k0
+        \\    w0 = 0
+        \\    until w0
+        \\      begin
+        \\        if c
+        \\          begin
+        \\            -> { }
+        \\          end while w1
+        \\        end
+        \\      rescue ZeroDivisionError
+        \\      end
+        \\    end
+        \\  end
+        \\end
+        \\:compiled.inspect
+    );
+    try std.testing.expectEqualStrings(":compiled", v.cast(RString).slice());
+}
