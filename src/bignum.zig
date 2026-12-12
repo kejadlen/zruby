@@ -1417,3 +1417,114 @@ test "property: Integer arithmetic agrees with i256, Fixnum or bignum" {
         }
     }.prop);
 }
+
+const std_big = std.math.big.int;
+
+fn bigConst(mag: []const Digit, neg: bool) std_big.Const {
+    const t = trim(mag);
+    return if (t.len == 0) .{ .limbs = &.{0}, .positive = true } else .{ .limbs = t, .positive = !neg };
+}
+
+test "property: to_s matches std.math.big in every base" {
+    try hegel.check(@src(), .{}, {}, struct {
+        fn prop(_: void, tc: *hegel.TestCase) !void {
+            tc.note_draws = false;
+            // Past big2str_karatsuba_digits, so the halving path runs too.
+            const x = try drawDigits(tc, 1, 3 * big2str_karatsuba_digits);
+            const base = try tc.int(u8, 2, 36);
+            tc.note("x: {d} digits, base {d}", .{ x.len, base });
+
+            var got: std.ArrayList(u8) = .empty;
+            if (std.math.isPowerOfTwo(base)) try appendPowerOfTwo(tc.arena, &got, x, base) else try appendGeneric(tc.arena, &got, x, base);
+            const want = try bigConst(x, false).toStringAlloc(tc.arena, base, .lower);
+            if (!std.mem.eql(u8, want, got.items)) {
+                tc.note("want {s}\ngot  {s}", .{ want, got.items });
+                return error.ToSDiffers;
+            }
+        }
+    }.prop);
+}
+
+test "property: parsing digits matches std.math.big in every base" {
+    try hegel.check(@src(), .{}, {}, struct {
+        fn prop(_: void, tc: *hegel.TestCase) !void {
+            tc.note_draws = false;
+            const base = try tc.int(u8, 2, 36);
+            // Past str2big_karatsuba_digits chunks, so combineChunks runs too.
+            const values = try tc.arena.alloc(u8, try tc.int(usize, 1, 64 * str2big_karatsuba_digits));
+            const text = try tc.arena.alloc(u8, values.len);
+            for (values, text) |*v, *ch| {
+                v.* = try tc.int(u8, 0, base - 1);
+                ch.* = digit_chars[v.*];
+            }
+            tc.note("base {d}: {s}", .{ base, text });
+
+            var mag: std.ArrayList(Digit) = .empty;
+            try fromDigitValues(tc.arena, values, base, &mag);
+            var want = try std_big.Managed.init(tc.arena);
+            try want.setString(base, text);
+            if (bigConst(mag.items, false).order(want.toConst()) != .eq) return error.ParseDiffers;
+        }
+    }.prop);
+}
+
+/// Any f64 bit pattern, or one at or next to `near`, where rounding and
+/// comparison are hardest.
+fn drawF64(tc: *hegel.TestCase, near: f64) !f64 {
+    return switch (try tc.int(u8, 0, 3)) {
+        0 => @bitCast(try tc.int(u64, 0, std.math.maxInt(u64))),
+        1 => near,
+        2 => std.math.nextAfter(f64, near, std.math.inf(f64)),
+        else => std.math.nextAfter(f64, near, -std.math.inf(f64)),
+    };
+}
+
+test "property: Float conversions and comparisons agree with std.math.big" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try hegel.check(@src(), .{ .test_cases = 1000 }, vm.runtime(), struct {
+        fn prop(rt: *Runtime, tc: *hegel.TestCase) !void {
+            tc.note_draws = false;
+            // Up to 1280 bits, past the largest finite f64.
+            const mag = try drawDigits(tc, 1, 20);
+            const neg = try tc.boolean();
+            const want_f = bigConst(mag, neg).toFloat(f64, .nearest_even)[0];
+            const d = try drawF64(tc, want_f);
+            tc.note("x = {s}{x}, d = {e}", .{ if (neg) "-" else "", bigConst(mag, false), d });
+
+            const scope = rt.newScope();
+            defer scope.release();
+            const x = scope.holdRef(try RBignum.fromDigits(rt, mag, neg));
+            try tc.expectEqual(want_f, toF64(x.get()));
+
+            if (std.math.isNan(d)) {
+                try tc.expectEqual(@as(?std.math.Order, null), try cmpFloat(rt, x.get(), d));
+                return;
+            }
+            const want_o: std.math.Order = if (std.math.isInf(d))
+                (if (d > 0) .lt else .gt)
+            else o: {
+                var buf: [20]std.math.big.Limb = undefined;
+                var t: std_big.Mutable = .{ .limbs = &buf, .len = 1, .positive = true };
+                _ = t.setFloat(d, .trunc);
+                const o = bigConst(mag, neg).order(t.toConst());
+                if (o != .eq) break :o o;
+                const frac = d - @trunc(d);
+                break :o if (frac > 0) .lt else if (frac < 0) .gt else .eq;
+            };
+            try tc.expectEqual(@as(?std.math.Order, want_o), try cmpFloat(rt, x.get(), d));
+
+            if (!std.math.isInf(d)) {
+                var buf: [20]std.math.big.Limb = undefined;
+                var t: std_big.Mutable = .{ .limbs = &buf, .len = 1, .positive = true };
+                _ = t.setFloat(d, .trunc);
+                const got = try fromF64(rt, d);
+                var gb: [1]Digit = undefined;
+                const gm = magOf(got, &gb);
+                if (bigConst(gm.ds, gm.neg).order(t.toConst()) != .eq) return error.FromF64Differs;
+            }
+        }
+    }.prop);
+}

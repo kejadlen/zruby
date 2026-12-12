@@ -916,6 +916,7 @@ fn whyEvalStopped(err: vm_interp.VM.Error) []const u8 {
 test {
     _ = @import("value.zig");
     _ = @import("hegel.zig");
+    _ = @import("properties.zig");
     _ = @import("object.zig");
     _ = @import("shared.zig");
     _ = @import("barrier.zig");
