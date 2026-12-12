@@ -45,6 +45,10 @@ pub const Scope = struct {
         /// The env slot, when this is one of `locals`.
         slot: ?u16 = null,
         captured: bool = false,
+        /// Captured before the body was compiled, so every write to it went to the
+        /// env and the env is never behind its SSA value. A spill would only undo
+        /// what a closure wrote.
+        env_resident: bool = false,
         /// Assignments compiled anywhere, parameters counting as one. Two means
         /// the local may be reassigned, so a shareable Proc can't read it.
         writes: u2 = 0,
@@ -839,6 +843,17 @@ pub const Scope = struct {
         return self.info(v).captured;
     }
 
+    /// A block or lambda in the body reaches this local, found before the body
+    /// was compiled.
+    pub fn markEnvResident(self: *Scope, slot: u16) void {
+        self.markCaptured(slot);
+        self.info(self.local_vars[slot]).env_resident = true;
+    }
+
+    pub fn isEnvResident(self: *Scope, v: Var) bool {
+        return self.info(v).env_resident;
+    }
+
     pub fn hasDef(self: *Scope, v: Var) bool {
         return self.info(v).defined;
     }
@@ -1201,7 +1216,13 @@ pub const Scope = struct {
             if (!p.dead) break false;
         } else true;
 
-        if (self.incomplete_phis.getPtr(block)) |inner| {
+        // Out of the map before filling them in: an operand read can open phis on
+        // other blocks, and growing the map would move this list from under us. A
+        // phi opened on this block meanwhile comes round on the next pass.
+        while (self.incomplete_phis.fetchRemove(block)) |kv| {
+            var pending = kv.value;
+            defer pending.deinit(self.allocator);
+            const inner = &pending;
             if (block.predecessors.items.len == 0) {
                 std.debug.assert(block.dead);
                 for (inner.items) |entry| {
@@ -1221,8 +1242,6 @@ pub const Scope = struct {
                     _ = try self.addPhiOperands(entry.v, block, entry.phi);
                 }
             }
-            inner.deinit(self.allocator);
-            _ = self.incomplete_phis.remove(block);
         }
 
         block.sealed = true;

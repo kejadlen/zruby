@@ -1272,6 +1272,65 @@ pub const Compiler = struct {
         return scan.found;
     }
 
+    /// Mark the locals a block or lambda in `body` reaches as captured before the
+    /// body is compiled, and put their values so far (parameters') in the env. Every
+    /// later write then goes to the env, so no spill can store a stale SSA copy
+    /// over what a closure wrote. A local captured some other way, by a `binding`,
+    /// is still captured when it is reached.
+    fn residentCapturedLocals(_: *Compiler, scope: *Scope, body: *const c.pm_node_t) !void {
+        if (scope.local_ids.len == 0) return;
+        const Scan = struct {
+            scope: *Scope,
+            /// Blocks and lambdas entered; a local this many scopes out is ours.
+            level: u32 = 0,
+
+            fn mark(s: *@This(), name: c.pm_constant_id_t, depth: u32) void {
+                if (s.level == 0 or depth != s.level) return;
+                for (s.scope.local_ids, 0..) |id, slot| {
+                    if (id == name) return s.scope.markEnvResident(@intCast(slot));
+                }
+            }
+
+            fn visit(n: ?*const c.pm_node_t, data: ?*anyopaque) callconv(.c) c.pm_visit_result_t {
+                const s: *@This() = @ptrCast(@alignCast(data));
+                const node = n.?;
+                switch (c.PM_NODE_TYPE(node)) {
+                    c.PM_DEF_NODE, c.PM_CLASS_NODE, c.PM_MODULE_NODE, c.PM_SINGLETON_CLASS_NODE => return c.PM_VISIT_SKIP,
+                    c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE => {
+                        s.level += 1;
+                        _ = c.pm_visit_child_nodes(node, visit, data);
+                        s.level -= 1;
+                        return c.PM_VISIT_SKIP;
+                    },
+                    c.PM_LOCAL_VARIABLE_READ_NODE => s.markAs(c.pm_local_variable_read_node_t, node),
+                    c.PM_LOCAL_VARIABLE_WRITE_NODE => s.markAs(c.pm_local_variable_write_node_t, node),
+                    c.PM_LOCAL_VARIABLE_TARGET_NODE => s.markAs(c.pm_local_variable_target_node_t, node),
+                    c.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => s.markAs(c.pm_local_variable_operator_write_node_t, node),
+                    c.PM_LOCAL_VARIABLE_AND_WRITE_NODE => s.markAs(c.pm_local_variable_and_write_node_t, node),
+                    c.PM_LOCAL_VARIABLE_OR_WRITE_NODE => s.markAs(c.pm_local_variable_or_write_node_t, node),
+                    else => {},
+                }
+                return c.PM_VISIT_DESCEND;
+            }
+
+            fn markAs(s: *@This(), comptime T: type, node: *const c.pm_node_t) void {
+                const x: *const T = @ptrCast(@alignCast(node));
+                s.mark(x.*.name, x.*.depth);
+            }
+        };
+        var scan: Scan = .{ .scope = scope };
+        _ = c.pm_visit_node(body, Scan.visit, &scan);
+
+        var ep: ?*Insn = null;
+        for (scope.local_vars, 0..) |v, slot| {
+            if (!scope.isEnvResident(v) or !scope.hasDef(v)) continue;
+            const env = ep orelse try scope.pushGetEp(0);
+            ep = env;
+            try scope.pushSetLocal(env, @intCast(slot), try scope.readVariable(v, scope.currentBlock()));
+            scope.locals_in_env = true;
+        }
+    }
+
     /// A local no source names, for a parameter Prism gives none.
     fn appendParamLocals(cc: *Compiler, out: *std.ArrayList(Local), params: *const c.pm_parameters_node_t) !void {
         const positional = [_]struct { list: c.pm_node_list_t, rest: bool = false }{
@@ -2267,6 +2326,7 @@ pub const Compiler = struct {
         scope.locals_in_env = true;
         var ep: ?*Insn = null;
         for (scope.local_vars, 0..) |lv, i| {
+            if (scope.isEnvResident(lv)) continue;
             const env = ep orelse blk: {
                 const e = try scope.pushGetEp(0);
                 ep = e;
@@ -3384,6 +3444,8 @@ pub const Compiler = struct {
                 }
             }
         }
+
+        if (node.*.body) |body| try cc.residentCapturedLocals(scope, body);
 
         if (scope.is_block and !eval_body) {
             const redo_target = try scope.newBlock();
@@ -7153,6 +7215,10 @@ pub const Compiler = struct {
         };
 
         if ((flags & c.PM_LOOP_FLAGS_BEGIN_MODIFIER) == c.PM_LOOP_FLAGS_BEGIN_MODIFIER) {
+            // Seed break_var on the way in too, as the pre-test header does: a
+            // read of it in the body (a `begin` region copies it to its pad)
+            // must find a definition on the entry edge, not only the back edge.
+            try scope.writeVariable(break_var, scope.currentBlock(), try scope.pushLoadNil());
             try scope.pushJump(body);
             scope.setCurrentBlock(body);
 
@@ -8229,7 +8295,6 @@ test "numbered parameters bind _1.._9 in blocks and lambdas" {
         \\[[[[:req, :_1]], [[:req, :_1], [:req, :_2]], [[:opt, :_1]], [[:opt, :_1], [:opt, :_2]], [[:req, :_1]], [[:opt, :_1]]], [1, 2, 9], ["a", ["a", nil], ["a", "b"], [1, 2], 30], [1, 2, 3, 4, 5, 6, 7, 8, 9], [:b9], [:_1, :_2], [true, true, false], [10, 20], ["numbered parameter '_1' is not a local variable", "numbered parameter '_1' is not a local variable", "numbered parameter '_1' is not a local variable", "implicit parameter '_3' is not defined for binding", "'a' is not an implicit parameter", "1 is not a symbol nor a string"], [true, true, true, true, true, true], 99, "local-variable"]
     , v.cast(RString).slice());
 }
-
 
 test "it binds a block's one implicit parameter" {
     const Process = @import("../process.zig").Process;
